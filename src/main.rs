@@ -1,6 +1,6 @@
 use anyhow::Result;
 use arkup::archive::{PackOptions, create_pack, verify_archive};
-use arkup::install::{ApplyOptions, apply, trust_key};
+use arkup::install::{ApplyOptions, apply_with_scratch, trust_key};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -76,7 +76,18 @@ enum Command {
         key: Option<PathBuf>,
     },
     /// Apply a verified update pack and retain backups of replaced files.
+    ///
+    /// Requires Linux 5.8+ with STATX_MNT_ID and procfs. Archive symlinks are
+    /// followed to a pinned regular file. Allow space on each destination mount
+    /// for rollback copies of displaced single-link files plus the staged update.
+    /// FAT/EFI recovery requires updater-owned files and parent directories
+    /// without group or other write permission.
     Apply {
+        /// Host directory for one private snapshot the size of the compressed archive.
+        /// Choose writable storage with sufficient free space and quota. Direct tmpfs and
+        /// ramfs are rejected. For OverlayFS, verify the upper layer is disk-backed.
+        #[arg(long, default_value = "/var/tmp")]
+        scratch_dir: PathBuf,
         package: PathBuf,
         #[arg(long, default_value = "/")]
         root: PathBuf,
@@ -180,19 +191,23 @@ fn run() -> Result<()> {
             }
         }
         Command::Apply {
+            scratch_dir,
             package,
             root,
             key,
             arch,
             allow_downgrade,
         } => {
-            let manifest = apply(&ApplyOptions {
-                archive: package,
-                root,
-                supplied_key: key,
-                architecture: arch,
-                allow_downgrade,
-            })?;
+            let manifest = apply_with_scratch(
+                &ApplyOptions {
+                    archive: package,
+                    root,
+                    supplied_key: key,
+                    architecture: arch,
+                    allow_downgrade,
+                },
+                &scratch_dir,
+            )?;
             println!(
                 "applied {} {} (sequence {}, {} entries)",
                 manifest.name,

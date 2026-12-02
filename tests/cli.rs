@@ -84,6 +84,23 @@ fn pack_with_options(
 }
 
 #[test]
+fn apply_help_explains_kernel_and_host_scratch_requirements() {
+    let help = success(arkup().args(["apply", "--help"]).output().unwrap());
+    for term in [
+        "Linux 5.8+",
+        "STATX_MNT_ID",
+        "--scratch-dir",
+        "Host directory",
+        "OverlayFS",
+        "writable storage",
+        "FAT/EFI",
+        "/var/tmp",
+    ] {
+        assert!(help.contains(term), "missing {term} in {help}");
+    }
+}
+
+#[test]
 fn pack_help_documents_base_sequence_binding() {
     let output = arkup().args(["pack", "--help"]).output().unwrap();
     let stdout = success(output);
@@ -176,6 +193,7 @@ fn cli_rejects_mismatched_update_base_and_accepts_the_matching_build() {
     let root = temp.path().join("system-root");
     let source = temp.path().join("target-source");
     let mismatched_pack = temp.path().join("mismatched.aup");
+    let scratch = tempfile::tempdir_in("/var/tmp").unwrap();
     let matching_pack = temp.path().join("matching.aup");
     fs::create_dir_all(source.join("etc")).unwrap();
     fs::create_dir_all(source.join("usr/bin")).unwrap();
@@ -241,10 +259,24 @@ fn cli_rejects_mismatched_update_base_and_accepts_the_matching_build() {
         10,
         &["etc/arkana-build-number"],
     );
+    let missing = scratch.path().join("missing-scratch");
+    let rejected = arkup()
+        .arg("apply")
+        .arg(&matching_pack)
+        .arg("--root")
+        .arg(&root)
+        .arg("--scratch-dir")
+        .arg(&missing)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains(missing.to_str().unwrap()));
     success(
         arkup()
             .args([
                 "apply",
+                "--scratch-dir",
+                scratch.path().to_str().unwrap(),
                 matching_pack.to_str().unwrap(),
                 "--root",
                 root.to_str().unwrap(),
