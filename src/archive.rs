@@ -13,8 +13,9 @@ use flate2::{Compression, GzBuilder};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::{self, Read, Seek, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tar::{Archive, Builder, EntryType, Header};
 use tempfile::NamedTempFile;
@@ -247,12 +248,117 @@ pub fn create_pack(options: &PackOptions) -> Result<UpdateManifest> {
     Ok(manifest)
 }
 
+// Verify before allocating scratch. Fingerprint the compressed stream during
+// that same pass, including any bytes the tar reader leaves at the end.
+pub(crate) struct VerifiedSource {
+    file: File,
+    size: u64,
+    digest: [u8; 32],
+}
+
+impl VerifiedSource {
+    pub(crate) fn open(
+        path: &Path,
+        root: &Path,
+        supplied_key: Option<&Path>,
+    ) -> Result<(Self, VerifiedPackage)> {
+        let mut file = open_archive_file(path)?;
+        let key = archive_key(&mut file, root, supplied_key)?;
+        Self::verify(file, &key)
+    }
+
+    fn verify(mut file: File, key: &VerifyingKey) -> Result<(Self, VerifiedPackage)> {
+        let size = file.metadata()?.len();
+        ensure!(
+            size <= MAX_ARCHIVE_BYTES,
+            "update pack exceeds the compressed-size limit"
+        );
+        file.rewind()?;
+        let mut limited = (&mut file).take(size);
+        let mut reader = HashingReader::new(&mut limited);
+        let verified = verify_contents(&mut reader, key)?;
+        io::copy(&mut reader, &mut io::sink())?;
+        ensure!(
+            reader.bytes_read == size && reader.inner.get_ref().metadata()?.len() == size,
+            "update pack size changed during verification"
+        );
+        let digest = reader.digest.finalize().into();
+        Ok((Self { file, size, digest }, verified))
+    }
+
+    pub(crate) fn check_scratch_space(&self, path: &Path) -> Result<()> {
+        let directory = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY)
+            .open(path)
+            .with_context(|| format!("cannot open host scratch directory {}", path.display()))?;
+        check_snapshot_storage(&directory, self.size)
+            .with_context(|| format!("host scratch directory {}", path.display()))
+    }
+
+    pub(crate) fn snapshot(mut self, path: &Path) -> Result<File> {
+        let mut copy = tempfile::tempfile_in(path)
+            .with_context(|| format!("cannot create private snapshot in {}", path.display()))?;
+        check_snapshot_storage(&copy, self.size)
+            .with_context(|| format!("host scratch directory {}", path.display()))?;
+        self.file.rewind()?;
+        let mut limited = self.file.take(self.size);
+        let mut reader = HashingReader::new(&mut limited);
+        io::copy(&mut reader, &mut copy).context(
+            "cannot write update snapshot in host scratch directory (check free space and quota)",
+        )?;
+        ensure!(
+            reader.bytes_read == self.size
+                && reader.inner.get_ref().metadata()?.len() == self.size
+                && <[u8; 32]>::from(reader.digest.finalize()) == self.digest,
+            "update pack changed after verification"
+        );
+        copy.sync_data().context(
+            "cannot flush update snapshot in host scratch directory (check free space and quota)",
+        )?;
+        copy.set_permissions(fs::Permissions::from_mode(0o400))?;
+        Ok(File::open(format!("/proc/self/fd/{}", copy.as_raw_fd()))?)
+    }
+}
+
+fn check_snapshot_storage(file: &File, size: u64) -> Result<()> {
+    // Linux UAPI linux/magic.h; libc does not export RAMFS_MAGIC.
+    const RAMFS_MAGIC: u32 = 0x8584_58f6;
+    let space = rustix::fs::fstatvfs(file)?;
+    ensure!(
+        !space.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY),
+        "host scratch mount is read-only; select writable storage with --scratch-dir"
+    );
+    let filesystem = rustix::fs::fstatfs(file)?;
+    ensure!(
+        filesystem.f_type as u32 != libc::TMPFS_MAGIC as u32
+            && filesystem.f_type as u32 != RAMFS_MAGIC,
+        "host scratch is tmpfs or ramfs; select disk-backed storage with --scratch-dir"
+    );
+    check_snapshot_space(size, space.f_bavail.saturating_mul(space.f_frsize))
+}
+
+fn check_snapshot_space(size: u64, available: u64) -> Result<()> {
+    ensure!(
+        size <= available,
+        "update snapshot requires {size} bytes of host scratch space, only {available} bytes available"
+    );
+    Ok(())
+}
+
 pub fn verify_archive(
     archive_path: &Path,
     root: &Path,
     supplied_key: Option<&Path>,
 ) -> Result<VerifiedPackage> {
-    let manifest = read_manifest_and_signature(archive_path)?;
+    let mut file = open_archive_file(archive_path)?;
+    let key = archive_key(&mut file, root, supplied_key)?;
+    file.rewind()?;
+    verify_contents(file, &key)
+}
+
+fn archive_key(file: &mut File, root: &Path, supplied_key: Option<&Path>) -> Result<VerifyingKey> {
+    let manifest = read_manifest_and_signature(file)?;
     let trusted_key_path = match supplied_key {
         Some(path) => path.to_path_buf(),
         None => root
@@ -293,19 +399,22 @@ pub fn verify_archive(
     }
     let verifying_key = key::load_verifying_key(&trusted_key_path)
         .with_context(|| format!("no trusted signing key for key id {}", manifest.key_id))?;
-    let verified = verify_archive_with_key(archive_path, &verifying_key)?;
     ensure!(
         key::key_id(&verifying_key.to_bytes()) == manifest.key_id,
         "trusted key does not match the update pack key id"
     );
-    Ok(verified)
+    Ok(verifying_key)
 }
 
 pub fn verify_archive_with_key(
     archive_path: &Path,
     verifying_key: &VerifyingKey,
 ) -> Result<VerifiedPackage> {
-    let mut archive = open_archive(archive_path)?;
+    verify_contents(open_archive_file(archive_path)?, verifying_key)
+}
+
+fn verify_contents(file: impl Read, verifying_key: &VerifyingKey) -> Result<VerifiedPackage> {
+    let mut archive = archive_reader(file);
     let mut entries = archive.entries()?;
     let manifest_entry = entries
         .next()
@@ -450,10 +559,19 @@ pub fn verify_archive_with_key(
 pub fn for_each_payload(
     archive_path: &Path,
     manifest: &UpdateManifest,
+    callback: impl FnMut(&UpdateEntry, &mut dyn Read) -> Result<()>,
+) -> Result<()> {
+    for_each_file_payload(&mut open_archive_file(archive_path)?, manifest, callback)
+}
+
+pub(crate) fn for_each_file_payload(
+    file: &mut File,
+    manifest: &UpdateManifest,
     mut callback: impl FnMut(&UpdateEntry, &mut dyn Read) -> Result<()>,
 ) -> Result<()> {
     manifest.validate()?;
-    let mut archive = open_archive(archive_path)?;
+    file.rewind()?;
+    let mut archive = archive_reader(file);
     let mut entries = archive.entries()?;
     let manifest_entry = entries
         .next()
@@ -570,8 +688,17 @@ pub fn for_each_payload(
     Ok(())
 }
 
-fn read_manifest_and_signature(archive_path: &Path) -> Result<UpdateManifest> {
-    let mut archive = open_archive(archive_path)?;
+fn manifest_input(file: &File) -> Result<io::Take<&File>> {
+    let size = file.metadata()?.len();
+    ensure!(
+        size <= MAX_ARCHIVE_BYTES,
+        "update pack exceeds the compressed-size limit"
+    );
+    Ok(file.take(size))
+}
+
+fn read_manifest_and_signature(file: &mut File) -> Result<UpdateManifest> {
+    let mut archive = archive_reader(manifest_input(file)?);
     let mut entries = archive.entries()?;
     let entry = entries
         .next()
@@ -590,16 +717,31 @@ fn read_manifest_and_signature(archive_path: &Path) -> Result<UpdateManifest> {
     Ok(manifest)
 }
 
-fn open_archive(path: &Path) -> Result<Archive<BoundedArchiveReader<GzDecoder<File>>>> {
-    let file = File::open(path)
-        .with_context(|| format!("cannot access update pack {}", path.display()))?;
+fn open_archive_file(path: &Path) -> Result<File> {
+    // Follow the caller's archive symlink once, like File::open. O_PATH only
+    // resolves and pins the inode, including for device nodes and FIFOs.
+    let pinned = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .with_context(|| format!("cannot access update pack {}", path.display()))?;
+    let pinned = File::from(pinned);
+    let metadata = pinned.metadata()?;
+    ensure!(metadata.is_file(), "update pack must be a regular file");
     ensure!(
-        file.metadata()?.len() <= MAX_ARCHIVE_BYTES,
+        metadata.len() <= MAX_ARCHIVE_BYTES,
         "update pack exceeds the compressed-size limit"
     );
-    Ok(Archive::new(BoundedArchiveReader::new(GzDecoder::new(
-        file,
-    ))))
+    Ok(File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?)
+}
+
+fn archive_reader<R: Read>(file: R) -> Archive<BoundedArchiveReader<GzDecoder<io::Take<R>>>> {
+    // Gzip headers and compressed blocks can consume input before producing
+    // tar bytes. Bound every pass below the decoder, including key lookup.
+    Archive::new(BoundedArchiveReader::new(GzDecoder::new(
+        file.take(MAX_ARCHIVE_BYTES),
+    )))
 }
 
 // Check raw headers before tar's iterator can buffer GNU/PAX extensions. File
@@ -1108,10 +1250,40 @@ mod tests {
         options.deletions.push("b-obsolete".into());
         let manifest = create_pack(&options).unwrap();
         rewrite_archive(&package, &reordered, |_, _, entries| entries.reverse());
-        let verified = verify_archive_with_key(&reordered, &signing.verifying_key()).unwrap();
+        let (input, verified) = VerifiedSource::verify(
+            open_archive_file(&reordered).unwrap(),
+            &signing.verifying_key(),
+        )
+        .unwrap();
+        let (stale_input, _) = VerifiedSource::verify(
+            open_archive_file(&reordered).unwrap(),
+            &signing.verifying_key(),
+        )
+        .unwrap();
+        let old_path = temp.path().join("old-reordered.aup");
+        fs::hard_link(&reordered, &old_path).unwrap();
+        fs::rename(&package, &reordered).unwrap();
+        let mut snapshot = input.snapshot(Path::new("/var/tmp")).unwrap();
+        assert_eq!(snapshot.metadata().unwrap().nlink(), 0);
+        assert_eq!(
+            snapshot.metadata().unwrap().dev(),
+            fs::metadata("/var/tmp").unwrap().dev()
+        );
+        // Exercise both modification of the original inode and replacement
+        // with another valid archive containing a different tar order.
+        let mut changed = fs::read(&old_path).unwrap();
+        *changed.last_mut().unwrap() ^= 1;
+        fs::write(&old_path, changed).unwrap();
+        assert!(
+            stale_input
+                .snapshot(Path::new("/var/tmp"))
+                .unwrap_err()
+                .to_string()
+                .contains("changed after verification")
+        );
 
         let mut applied_order = Vec::new();
-        for_each_payload(&reordered, &manifest, |entry, _| {
+        for_each_file_payload(&mut snapshot, &manifest, |entry, _| {
             applied_order.push(entry.path.clone());
             Ok(())
         })
@@ -1123,6 +1295,93 @@ mod tests {
             .collect();
         assert_eq!(planned_order, ["z-file", "a-file", "b-obsolete"]);
         assert_eq!(planned_order, applied_order.iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn manifest_input_stops_at_original_size_when_source_grows() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"before").unwrap();
+        file.rewind().unwrap();
+        let mut input = manifest_input(&file).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, b"after", 6).unwrap();
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"before");
+        file.set_len(MAX_ARCHIVE_BYTES + 1).unwrap();
+        assert!(
+            manifest_input(&file)
+                .unwrap_err()
+                .to_string()
+                .contains("compressed-size limit")
+        );
+    }
+
+    #[test]
+    fn scratch_capacity_is_checked_at_the_exact_size() {
+        let memory_file =
+            rustix::fs::memfd_create("arkup-test", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        let error = check_snapshot_storage(&File::from(memory_file), 1).unwrap_err();
+        assert!(error.to_string().contains("--scratch-dir"));
+        assert!(check_snapshot_space(4096, 4096).is_ok());
+        let error = check_snapshot_space(4097, 4096).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("4097 bytes of host scratch space, only 4096")
+        );
+    }
+
+    #[test]
+    fn archive_open_rejects_devices_and_unconnected_fifos() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::empty(),
+            0,
+        )
+        .unwrap();
+        let alias = temp.path().join("archive-link");
+        symlink(&fifo, &alias).unwrap();
+        assert!(
+            open_archive_file(&alias)
+                .unwrap_err()
+                .to_string()
+                .contains("regular file")
+        );
+        fs::remove_file(&alias).unwrap();
+        let payload = temp.path().join("regular");
+        fs::write(&payload, b"regular").unwrap();
+        symlink(&payload, &alias).unwrap();
+        let mut pinned = open_archive_file(&alias).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&fifo, &alias).unwrap();
+        let mut body = String::new();
+        pinned.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "regular");
+        let regular = temp.path().join("regular");
+        fs::write(&regular, b"original").unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&regular, &alias).unwrap();
+        let mut pinned = open_archive_file(&alias).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink("/dev/zero", &alias).unwrap();
+        assert!(open_archive_file(&alias).is_err());
+        let mut bytes = Vec::new();
+        pinned.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"original");
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            send.send(open_archive_file(&fifo).unwrap_err()).unwrap();
+        });
+        let error = receive
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("FIFO open blocked");
+        assert!(error.to_string().contains("regular file"));
+        let error = open_archive_file(Path::new("/dev/zero")).unwrap_err();
+        assert!(error.to_string().contains("regular file"));
     }
 
     #[test]

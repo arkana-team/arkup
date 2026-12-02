@@ -1,20 +1,36 @@
 use super::{
-    DirectoryCache, FILE_DESCRIPTOR_RESERVE, InstalledRecord, MAX_TRANSACTION_DIRECTORY_FDS,
-    check_destination, is_modified_deleted_config, resolve_existing_destination_with_cache,
+    DirectoryIdentity, FILE_DESCRIPTOR_RESERVE, InstalledRecord, MAX_TRANSACTION_DIRECTORY_FDS,
+    check_destination, config_modified, sha256_file,
 };
 use crate::manifest::{EntryKind, UpdateEntry};
 use anyhow::{Context, Result, bail, ensure};
+use rustix::fs::{AtFlags, CWD, FileType, StatxFlags, statx};
+use rustix::io::Errno;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
-use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+
+// Different mounts of one directory expose the same child names, but each
+// view needs its own retained FD. A nested mount can hide an underlying child.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DirectoryObject {
+    Existing { device: (u32, u32), inode: u64 },
+    Created(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DirectoryView {
+    object: DirectoryObject,
+    mount: u64,
+}
 
 #[derive(Clone)]
 enum Node {
-    Directory(Option<(u64, u64)>),
+    Directory(DirectoryView),
     Symlink(PathBuf),
-    File,
+    File(Option<String>),
+    Unsupported,
     Missing,
 }
 
@@ -22,9 +38,16 @@ enum Node {
 // verifies live directories before writing and retains their handles for rollback.
 pub(super) struct DescriptorPlan<'a> {
     root: &'a Path,
-    changes: HashMap<PathBuf, Node>,
-    existing_directories: HashSet<(u64, u64)>,
-    new_directories: usize,
+    directories: HashMap<PathBuf, DirectoryView>,
+    changes: HashMap<(DirectoryObject, OsString), (u64, Node)>,
+    retained: HashSet<DirectoryView>,
+    recovery_parents: HashSet<DirectoryView>,
+    pub(super) originals: Vec<PathBuf>,
+    mountpoints: HashSet<PathBuf>,
+    state_entries: HashSet<(DirectoryObject, OsString)>,
+    state_directories: HashSet<DirectoryObject>,
+    tracing_state: bool,
+    created: usize,
 }
 
 impl<'a> DescriptorPlan<'a> {
@@ -32,13 +55,43 @@ impl<'a> DescriptorPlan<'a> {
         Self {
             root,
             changes: HashMap::new(),
-            existing_directories: HashSet::new(),
-            new_directories: 0,
+            directories: HashMap::new(),
+            retained: HashSet::new(),
+            recovery_parents: HashSet::new(),
+            originals: Vec::new(),
+            mountpoints: HashSet::new(),
+            state_entries: HashSet::new(),
+            state_directories: HashSet::new(),
+            tracing_state: false,
+            created: 0,
         }
     }
 
     pub(super) fn required(&self) -> usize {
-        self.existing_directories.len() + self.new_directories + FILE_DESCRIPTOR_RESERVE
+        self.retained.len() + self.recovery_parents.len() + FILE_DESCRIPTOR_RESERVE
+    }
+
+    pub(super) fn plan_state(&mut self, record: &str) -> Result<()> {
+        // Remember every traversed entry, including intermediate symlinks in
+        // symlink targets. Parent object + name also covers bind aliases.
+        self.tracing_state = true;
+        for relative in [
+            record,
+            &format!("{}/arkup.lock", super::STATE_DIRECTORY),
+            &format!("{}/.arkup-directory-marker", super::BACKUP_DIRECTORY),
+        ] {
+            let path = self
+                .resolve(relative, true, None)?
+                .context("missing state parent")?;
+            let parent = self.parent_view(&path)?;
+            self.state_directories.insert(parent.object);
+            self.state_entries.insert((
+                parent.object,
+                path.file_name().context("missing state leaf")?.into(),
+            ));
+        }
+        self.tracing_state = false;
+        Ok(())
     }
 
     pub(super) fn resolve(
@@ -49,8 +102,8 @@ impl<'a> DescriptorPlan<'a> {
     ) -> Result<Option<PathBuf>> {
         let mut parts = relative.split('/').peekable();
         let mut current = self.root.to_path_buf();
-        if let Node::Directory(Some(identity)) = self.node(&current)? {
-            self.retain(identity)?;
+        if let Node::Directory(identity) = self.node(&current)? {
+            self.retain(identity, protected.is_some())?;
         } else {
             bail!(
                 "target root is no longer a directory: {}",
@@ -65,9 +118,7 @@ impl<'a> DescriptorPlan<'a> {
             }
             match self.node(&candidate)? {
                 Node::Directory(identity) => {
-                    if let Some(identity) = identity {
-                        self.retain(identity)?;
-                    }
+                    self.retain(identity, protected.is_some())?;
                     current = candidate;
                 }
                 Node::Symlink(target) => {
@@ -82,8 +133,9 @@ impl<'a> DescriptorPlan<'a> {
                     for component in resolved.strip_prefix(self.root)?.components() {
                         ancestor.push(component);
                         match self.node(&ancestor)? {
-                            Node::Directory(Some(identity)) => self.retain(identity)?,
-                            Node::Directory(None) => {}
+                            Node::Directory(identity) => {
+                                self.retain(identity, protected.is_some())?
+                            }
                             _ => bail!(
                                 "update path parent is not a directory: {}",
                                 ancestor.display()
@@ -93,14 +145,18 @@ impl<'a> DescriptorPlan<'a> {
                     current = resolved;
                 }
                 Node::Missing if create_parents => {
-                    self.changes
-                        .insert(candidate.clone(), Node::Directory(None));
-                    self.new_directories += 1;
-                    self.check_size()?;
+                    let view = DirectoryView {
+                        object: DirectoryObject::Created(self.created),
+                        mount: self.parent_view(&candidate)?.mount,
+                    };
+                    self.created += 1;
+                    self.project(&candidate, Node::Directory(view))?;
+                    self.directories.insert(candidate.clone(), view);
+                    self.retain(view, protected.is_some())?;
                     current = candidate;
                 }
                 Node::Missing => return Ok(None),
-                Node::File => bail!(
+                Node::File(_) | Node::Unsupported => bail!(
                     "update path parent is not a directory: {}",
                     candidate.display()
                 ),
@@ -112,13 +168,31 @@ impl<'a> DescriptorPlan<'a> {
     pub(super) fn project_entry(
         &mut self,
         entry: &UpdateEntry,
-        path: PathBuf,
+        mut path: PathBuf,
         previous: Option<&InstalledRecord>,
+        protected: &[PathBuf],
     ) -> Result<()> {
-        let existing = self.node(&path)?;
-        if matches!(existing, Node::Directory(_)) {
-            // Apply will refuse to replace it. Its directory identity is unchanged.
-            return Ok(());
+        let existing = self.supported_leaf(&path)?;
+        if entry.config && !matches!(existing, Node::Missing) {
+            let modified =
+                config_modified(matches!(existing, Node::File(_)), entry, previous, || {
+                    if let Node::File(Some(hash)) = &existing {
+                        return Ok(hash.clone());
+                    }
+                    self.disk_hash(&path)
+                })?;
+            if modified {
+                if entry.kind == EntryKind::Delete {
+                    return Ok(());
+                }
+                path.as_mut_os_string().push(".arkup-new");
+                check_destination(self.root, &path, Some(protected))?;
+                ensure!(
+                    matches!(self.node(&path)?, Node::Missing),
+                    "refusing to overwrite existing configuration update {}",
+                    path.display()
+                );
+            }
         }
         let node = match entry.kind {
             EntryKind::Symlink => Node::Symlink(PathBuf::from(
@@ -127,45 +201,91 @@ impl<'a> DescriptorPlan<'a> {
                     .as_deref()
                     .context("symlink entry has no target")?,
             )),
-            // A config file installed over a symlink goes to a sidecar. The
-            // symlink itself remains available for later directory resolution.
-            EntryKind::File if entry.config && matches!(existing, Node::Symlink(_)) => {
-                return Ok(());
-            }
-            EntryKind::File => Node::File,
+            EntryKind::File => Node::File(entry.sha256.clone()),
             EntryKind::Delete if matches!(existing, Node::Missing) => return Ok(()),
-            EntryKind::Delete if entry.config => {
-                // A previous payload operation through an alias may have changed
-                // this node; the on-disk hash would no longer predict apply.
-                ensure!(
-                    !self.changes.contains_key(&path),
-                    "cannot preflight config deletion after a projected change: {}",
-                    entry.path
-                );
-                let relative = path
-                    .strip_prefix(self.root)?
-                    .to_str()
-                    .context("non-UTF-8 config path")?;
-                let mut cache = DirectoryCache::default();
-                let destination =
-                    resolve_existing_destination_with_cache(self.root, relative, &mut cache)?
-                        .context("config deletion parent changed during preflight")?;
-                let metadata = destination
-                    .existing_metadata()?
-                    .context("config deletion changed during preflight")?;
-                if is_modified_deleted_config(&destination, &metadata, entry, previous)? {
-                    return Ok(());
-                }
-                Node::Missing
-            }
             EntryKind::Delete => Node::Missing,
         };
-        self.changes.insert(path, node);
+        self.plan_backup(&path)?;
+        self.project(&path, node)
+    }
+
+    fn supported_leaf(&mut self, path: &Path) -> Result<Node> {
+        let existing = self.node(path)?;
+        ensure!(
+            !matches!(existing, Node::Directory(_) | Node::Unsupported),
+            "refusing to replace unsupported destination {}",
+            path.display()
+        );
+        Ok(existing)
+    }
+
+    pub(super) fn check_record_destination(&mut self, relative: &str) -> Result<()> {
+        let path = self
+            .resolve(relative, true, None)?
+            .context("missing record parent")?;
+        self.supported_leaf(&path)?;
+        self.plan_backup(&path)?;
+        self.check_mountpoint(&path)
+    }
+
+    fn plan_backup(&mut self, path: &Path) -> Result<()> {
+        if !matches!(self.node(path)?, Node::Missing) {
+            let parent = self.parent_view(path)?;
+            self.recovery_parents.insert(parent);
+            let key = (
+                parent.object,
+                path.file_name().context("missing backup leaf")?.into(),
+            );
+            if !self.changes.contains_key(&key) {
+                self.originals.push(path.to_owned());
+            }
+            self.check_size()?;
+        }
         Ok(())
     }
 
-    fn retain(&mut self, identity: (u64, u64)) -> Result<()> {
-        self.existing_directories.insert(identity);
+    fn check_mountpoint(&self, path: &Path) -> Result<()> {
+        ensure!(
+            !self.mountpoints.contains(path),
+            "refusing to replace mount point {}",
+            path.display()
+        );
+        Ok(())
+    }
+
+    fn parent_view(&self, path: &Path) -> Result<DirectoryView> {
+        path.parent()
+            .and_then(|parent| self.directories.get(parent))
+            .copied()
+            .context("missing resolved parent during preflight")
+    }
+
+    fn project(&mut self, path: &Path, node: Node) -> Result<()> {
+        self.check_mountpoint(path)?;
+        let parent = self.parent_view(path)?;
+        let name = path.file_name().context("missing update leaf")?.to_owned();
+        let key = (parent.object, name);
+        ensure!(
+            self.tracing_state || !self.state_entries.contains(&key),
+            "update would redirect or replace active updater state at {}",
+            path.display()
+        );
+        self.changes.insert(key, (parent.mount, node));
+        Ok(())
+    }
+
+    // The projected parent is already resolved. Open each component relative
+    // to its parent without following links or retaining the entire chain.
+    fn disk_hash(&self, path: &Path) -> Result<String> {
+        sha256_file(&super::resolved_leaf(self.root, path)?)
+    }
+
+    fn retain(&mut self, identity: DirectoryView, payload: bool) -> Result<()> {
+        ensure!(
+            !payload || !self.state_directories.contains(&identity.object),
+            "update path enters a protected updater state directory"
+        );
+        self.retained.insert(identity);
         self.check_size()
     }
 
@@ -178,31 +298,84 @@ impl<'a> DescriptorPlan<'a> {
         Ok(())
     }
 
-    fn node(&self, path: &Path) -> Result<Node> {
-        if let Some(node) = self.changes.get(path) {
-            return Ok(node.clone());
+    fn node(&mut self, path: &Path) -> Result<Node> {
+        if path != self.root {
+            let parent = self.parent_view(path)?;
+            let name = path.file_name().context("missing update leaf")?.to_owned();
+            let key = (parent.object, name);
+            if self.tracing_state {
+                self.state_entries.insert(key.clone());
+            }
+            if let Some((mount, node)) = self.changes.get(&key) {
+                // Only look through a different live mount if it exposes the
+                // same child. A mount directly on that name hides the change.
+                let hidden = *mount != parent.mount
+                    && matches!(parent.object, DirectoryObject::Existing { .. })
+                    && Self::stat(path)?.is_some_and(|stat| stat.stx_mnt_id != parent.mount);
+                if !hidden {
+                    let mut node = node.clone();
+                    if let Node::Directory(view) = &mut node {
+                        view.mount = parent.mount;
+                        self.directories.insert(path.to_owned(), *view);
+                    }
+                    return Ok(node);
+                }
+            }
+            if matches!(parent.object, DirectoryObject::Created(_)) {
+                return Ok(Node::Missing);
+            }
         }
-        if path
-            .parent()
-            .is_some_and(|parent| matches!(self.changes.get(parent), Some(Node::Directory(None))))
-        {
+        let Some(stat) = Self::stat(path)? else {
             return Ok(Node::Missing);
-        }
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Node::Missing),
-            Err(error) => return Err(error.into()),
         };
-        Ok(if metadata.is_dir() {
-            Node::Directory(Some((metadata.dev(), metadata.ino())))
-        } else if metadata.file_type().is_symlink() {
-            Node::Symlink(fs::read_link(path)?)
-        } else {
-            Node::File
+        if path != self.root && self.parent_view(path)?.mount != stat.stx_mnt_id {
+            self.mountpoints.insert(path.to_owned());
+        }
+        Ok(match FileType::from_raw_mode(stat.stx_mode.into()) {
+            FileType::Directory => {
+                let id = DirectoryIdentity::from_stat(&stat)?;
+                let view = DirectoryView {
+                    object: DirectoryObject::Existing {
+                        device: id.device,
+                        inode: id.inode,
+                    },
+                    mount: id.mount,
+                };
+                self.directories.insert(path.to_owned(), view);
+                Node::Directory(view)
+            }
+            FileType::Symlink => Node::Symlink(fs::read_link(path)?),
+            FileType::RegularFile => Node::File(None),
+            _ => Node::Unsupported,
         })
     }
 
-    fn resolve_alias(&self, parent: &Path, target: &Path, links: &mut usize) -> Result<PathBuf> {
+    fn stat(path: &Path) -> Result<Option<rustix::fs::Statx>> {
+        match statx(
+            CWD,
+            path,
+            AtFlags::SYMLINK_NOFOLLOW,
+            DirectoryIdentity::FIELDS | StatxFlags::TYPE,
+        ) {
+            Ok(stat) => {
+                ensure!(
+                    StatxFlags::from_bits_retain(stat.stx_mask)
+                        .contains(StatxFlags::MNT_ID | StatxFlags::TYPE),
+                    "cannot identify update path type and mount"
+                );
+                Ok(Some(stat))
+            }
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn resolve_alias(
+        &mut self,
+        parent: &Path,
+        target: &Path,
+        links: &mut usize,
+    ) -> Result<PathBuf> {
         *links += 1;
         ensure!(*links <= 40, "too many directory symlinks");
         let (mut current, path) = if target.is_absolute() {

@@ -1,7 +1,8 @@
 mod destination;
 mod preflight;
+mod recovery;
 
-use crate::archive::{for_each_payload, verify_archive};
+use crate::archive::{VerifiedSource, for_each_file_payload};
 use crate::key;
 use crate::manifest::{
     EntryKind, FORMAT_VERSION, MAX_MANIFEST_BYTES, PROTECTED_PATHS, UpdateEntry, UpdateManifest,
@@ -10,19 +11,19 @@ use crate::manifest::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use destination::{Destination, create_directory, open_directory};
+use destination::{Destination, create_directory, open_directory, open_regular_file_at};
 use preflight::DescriptorPlan;
-use rustix::fs::{AtFlags, FileType, Stat};
+use recovery::{Original, RollbackLinks};
+use rustix::fs::{self as at, AtFlags, FileType, Mode, Stat, Statx, StatxFlags, statx};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::symlink;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -58,13 +59,43 @@ struct InstalledRecord {
 
 struct AppliedChange {
     destination: Destination,
-    backup: Option<Snapshot>,
+    backup: Option<Original>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DirectoryIdentity {
+    device: (u32, u32),
+    inode: u64,
+    mount: u64,
+}
+
+impl DirectoryIdentity {
+    const FIELDS: StatxFlags = StatxFlags::INO.union(StatxFlags::MNT_ID);
+
+    fn of(directory: &File) -> Result<Self> {
+        let stat = statx(directory, "", AtFlags::EMPTY_PATH, Self::FIELDS)
+            .context("ArkUp requires STATX_MNT_ID (Linux 5.8 or newer)")?;
+        Self::from_stat(&stat)
+    }
+
+    fn from_stat(stat: &Statx) -> Result<Self> {
+        ensure!(
+            StatxFlags::from_bits_retain(stat.stx_mask).contains(Self::FIELDS),
+            "ArkUp requires STATX_MNT_ID and inode identity (Linux 5.8 or newer)"
+        );
+        Ok(Self {
+            device: (stat.stx_dev_major, stat.stx_dev_minor),
+            inode: stat.stx_ino,
+            mount: stat.stx_mnt_id,
+        })
+    }
 }
 
 #[derive(Default)]
 struct DirectoryCache {
-    directories: HashMap<(u64, u64), Arc<File>>,
+    directories: HashMap<DirectoryIdentity, Arc<File>>,
     file_descriptor_limit: Option<FileDescriptorLimit>,
+    rollback: RollbackLinks,
 }
 
 struct DirectoryContext<'a> {
@@ -77,12 +108,27 @@ impl DirectoryCache {
         Self {
             directories: HashMap::new(),
             file_descriptor_limit: Some(file_descriptor_limit),
+            rollback: RollbackLinks::default(),
         }
     }
 
+    fn prepare_original(&mut self, destination: &Destination) -> Result<()> {
+        self.ensure_recovery_room(destination)?;
+        self.rollback.prepare(destination)
+    }
+
+    fn ensure_recovery_room(&mut self, destination: &Destination) -> Result<()> {
+        if let Some(limit) = &mut self.file_descriptor_limit {
+            let required = self.directories.len()
+                + self.rollback.required_directories(destination)?
+                + FILE_DESCRIPTOR_RESERVE;
+            limit.ensure(required)?;
+        }
+        Ok(())
+    }
+
     fn share(&mut self, directory: File) -> Result<Arc<File>> {
-        let metadata = directory.metadata()?;
-        let identity = (metadata.dev(), metadata.ino());
+        let identity = DirectoryIdentity::of(&directory)?;
         if let Some(existing) = self.directories.get(&identity) {
             return Ok(Arc::clone(existing));
         }
@@ -90,6 +136,7 @@ impl DirectoryCache {
             let required = self
                 .directories
                 .len()
+                .saturating_add(self.rollback.directory_count())
                 .saturating_add(1)
                 .saturating_add(FILE_DESCRIPTOR_RESERVE);
             file_descriptor_limit.ensure(required)?;
@@ -117,6 +164,38 @@ impl Drop for FileDescriptorLimit {
 }
 
 impl FileDescriptorLimit {
+    fn current_limits() -> Result<libc::rlimit> {
+        let mut limits = unsafe { std::mem::zeroed::<libc::rlimit>() };
+        ensure!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } == 0,
+            "cannot read the process file descriptor limit: {}",
+            io::Error::last_os_error()
+        );
+        Ok(limits)
+    }
+
+    fn reserve_preflight(&mut self, transaction_fds: usize) -> Result<()> {
+        // If even procfs enumeration cannot open its FD, every slot below
+        // the soft limit is occupied. Make room and then take the real count.
+        let mut listing = match fs::read_dir("/proc/self/fd") {
+            Err(error) if error.raw_os_error() == Some(libc::EMFILE) => {
+                self.already_open = usize::try_from(Self::current_limits()?.rlim_cur)?
+                    .saturating_sub(transaction_fds);
+                self.ensure(FILE_DESCRIPTOR_RESERVE)?;
+                fs::read_dir("/proc/self/fd")
+            }
+            result => result,
+        }
+        .context("cannot enumerate descriptors for update preflight")?;
+        let count = listing.try_fold(0usize, |count, entry| entry.map(|_| count + 1))?;
+        // The listing itself closes here. Live transaction FDs already have
+        // slots in FILE_DESCRIPTOR_RESERVE along with the transient handles.
+        self.already_open = count
+            .checked_sub(1 + transaction_fds)
+            .context("inconsistent open descriptor count")?;
+        self.ensure(FILE_DESCRIPTOR_RESERVE)
+    }
+
     fn ensure(&mut self, required: usize) -> Result<()> {
         ensure!(
             required <= MAX_TRANSACTION_DIRECTORY_FDS,
@@ -127,12 +206,7 @@ impl FileDescriptorLimit {
             .context("update file descriptor requirement overflow")?;
         let required = libc::rlim_t::try_from(required)
             .context("update file descriptor requirement is outside the supported range")?;
-        let mut limits = unsafe { std::mem::zeroed::<libc::rlimit>() };
-        ensure!(
-            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } == 0,
-            "cannot read the process file descriptor limit: {}",
-            io::Error::last_os_error()
-        );
+        let mut limits = Self::current_limits()?;
         if limits.rlim_cur >= required {
             return Ok(());
         }
@@ -156,22 +230,17 @@ impl FileDescriptorLimit {
 }
 
 fn reserve_file_descriptors<'a>(
+    limit: &mut FileDescriptorLimit,
     root: &Path,
     entries: impl Iterator<Item = &'a UpdateEntry>,
     record_relative: &str,
     previous: Option<&InstalledRecord>,
-) -> Result<FileDescriptorLimit> {
+) -> Result<Vec<PathBuf>> {
     let mut plan = DescriptorPlan::new(root);
     // State is created before the payload. Include its directories in the same
     // budget as the record parent and payload directories, even when absent.
-    plan.resolve(record_relative, true, None)
-        .context("cannot preflight installed record path")?;
-    plan.resolve(
-        &format!("{BACKUP_DIRECTORY}/.arkup-directory-marker"),
-        true,
-        None,
-    )
-    .context("cannot preflight backup directory path")?;
+    plan.plan_state(record_relative)
+        .context("cannot preflight updater state")?;
     let protected = protected_update_paths(root)?;
     for entry in entries {
         let Some(path) = plan
@@ -184,43 +253,27 @@ fn reserve_file_descriptors<'a>(
         else {
             continue;
         };
-        plan.project_entry(entry, path, previous)?;
+        plan.project_entry(entry, path, previous, &protected)?;
     }
-    // Resolve again in the projected tree, just as write_record does after
-    // applying the payload.
-    plan.resolve(record_relative, true, None)
+    // Check the installed-record destination in the final projected tree.
+    plan.check_record_destination(record_relative)
         .context("cannot preflight final installed record path")?;
 
-    // read_dir itself holds a descriptor, which is intentionally included in
-    // the count. If procfs is unavailable or enumeration fails, fail closed.
-    let already_open = fs::read_dir("/proc/self/fd")
-        .context("cannot count open file descriptors for update preflight")?
-        .try_fold(0_usize, |count, entry| {
-            entry?;
-            count
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("file descriptor count overflow"))
-        })
-        .context("cannot count open file descriptors for update preflight")?;
-    let mut limit = FileDescriptorLimit {
-        original: None,
-        already_open,
-    };
     limit.ensure(plan.required())?;
-    Ok(limit)
-}
-
-struct Snapshot {
-    path: PathBuf,
-    kind: SnapshotKind,
-}
-
-enum SnapshotKind {
-    Symlink,
-    File(fs::Metadata),
+    Ok(plan.originals)
 }
 
 pub fn apply(options: &ApplyOptions) -> Result<UpdateManifest> {
+    apply_with_scratch(options, Path::new("/var/tmp"))
+}
+
+pub fn apply_with_scratch(options: &ApplyOptions, scratch: &Path) -> Result<UpdateManifest> {
+    // RLIMIT_NOFILE belongs to the process, even for different target roots.
+    // This guard outlives the transaction's FileDescriptorLimit destructor.
+    static APPLY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _process_lock = APPLY_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("an earlier apply panicked; restart ArkUp"))?;
     let root = options
         .root
         .canonicalize()
@@ -233,7 +286,15 @@ pub fn apply(options: &ApplyOptions) -> Result<UpdateManifest> {
         );
     }
 
-    let verified = verify_archive(&options.archive, &root, options.supplied_key.as_deref())?;
+    let mut file_descriptor_limit = FileDescriptorLimit {
+        original: None,
+        already_open: 0,
+    };
+    file_descriptor_limit.reserve_preflight(0)?;
+    DirectoryIdentity::of(&open_root_directory(&root)?)?;
+
+    let (source, verified) =
+        VerifiedSource::open(&options.archive, &root, options.supplied_key.as_deref())?;
     let manifest = verified.manifest;
     let architecture = options
         .architecture
@@ -247,58 +308,102 @@ pub fn apply(options: &ApplyOptions) -> Result<UpdateManifest> {
     );
 
     let record_relative = format!("{INSTALLED_DIRECTORY}/{}.json", manifest.name);
-    let record_path = root.join(&record_relative);
-    let preflight_record = read_record(&record_path, &manifest.name)?;
+    let preflight_record = read_record(&root, &record_relative, &manifest.name)?;
     let mut payload_order = verified
         .payload_order
         .iter()
         .map(|&index| &manifest.entries[index]);
-    let file_descriptor_limit = reserve_file_descriptors(
+    reserve_file_descriptors(
+        &mut file_descriptor_limit,
         &root,
         payload_order.clone(),
         &record_relative,
         preflight_record.as_ref(),
     )?;
 
-    ensure_state_directory(&root, STATE_DIRECTORY)?;
-    ensure_state_directory(&root, INSTALLED_DIRECTORY)?;
-    ensure_state_directory(&root, BACKUP_DIRECTORY)?;
-    let _lock = acquire_lock(&root)?;
+    check_update_sequence(
+        &root,
+        &manifest,
+        preflight_record.as_ref(),
+        options.allow_downgrade,
+    )?;
+    source.check_scratch_space(scratch)?;
+    let state = ensure_state_directory(&root, STATE_DIRECTORY)?;
+    let _lock = acquire_lock(&state)?;
 
-    let previous = read_record(&record_path, &manifest.name)?;
+    // Verified source, state directory and flock file are already reserved.
+    file_descriptor_limit.reserve_preflight(3)?;
+    let state_path = resolve_path(
+        &root,
+        &format!("{STATE_DIRECTORY}/arkup.lock"),
+        None,
+        true,
+        None,
+    )?
+    .context("updater state disappeared while acquiring the lock")?;
+    ensure!(
+        DirectoryIdentity::of(&state_path.parent)? == DirectoryIdentity::of(&state)?,
+        "updater state moved while acquiring the lock"
+    );
+    drop(state_path);
+    let record_at = |parent| Destination {
+        parent,
+        name: format!("{}.json", manifest.name).into(),
+        path: root.join(&record_relative),
+    };
+    let installed = state_child_directory(&root, &state, "installed", false)?.map(record_at);
+    let previous = match &installed {
+        Some(destination) => read_record_at(destination, &manifest.name)?,
+        None => None,
+    };
     ensure!(
         previous == preflight_record,
         "installed record changed during update preflight; retry"
     );
-    if let Some(base_sequence) = manifest.base_sequence {
-        let installed_sequence = read_installed_build_sequence(&root)?;
-        ensure!(
-            installed_sequence == base_sequence,
-            "update package requires base build {}, but installed system is at build {}",
-            base_sequence,
-            installed_sequence
-        );
-    }
-    if let Some(record) = &previous {
-        ensure!(
-            options.allow_downgrade || manifest.sequence > record.sequence,
-            "update sequence {} is not newer than installed sequence {}; use --allow-downgrade to override",
-            manifest.sequence,
-            record.sequence
-        );
-    }
+    check_update_sequence(&root, &manifest, previous.as_ref(), options.allow_downgrade)?;
 
+    // Another updater may have changed directory aliases or config contents
+    // while we waited, even if it installed a different package record.
+    let originals = reserve_file_descriptors(
+        &mut file_descriptor_limit,
+        &root,
+        payload_order.clone(),
+        &record_relative,
+        previous.as_ref(),
+    )?;
+
+    let mut archive = source.snapshot(scratch)?;
+    let mut directory_cache = DirectoryCache::with_file_descriptor_limit(file_descriptor_limit);
+    for path in originals {
+        // Walk the resolved parent without following any newly substituted link.
+        let destination = resolved_leaf(&root, &path)?;
+        let destination = Destination {
+            parent: directory_cache.share(destination.parent.try_clone()?)?,
+            ..destination
+        };
+        directory_cache
+            .prepare_original(&destination)
+            .with_context(|| format!("cannot prepare rollback for {}", path.display()))?;
+    }
+    let record_destination = match installed {
+        Some(destination) => destination,
+        None => record_at(
+            state_child_directory(&root, &state, "installed", true)?
+                .context("missing installed directory")?,
+        ),
+    };
+    let backups = state_child_directory(&root, &state, "backups", true)?
+        .context("missing backups directory")?;
     let backup_id = unique_backup_id(&manifest);
-    let backup_root = root.join(BACKUP_DIRECTORY).join(&backup_id);
-    fs::create_dir(&backup_root)
-        .with_context(|| format!("cannot create backup directory {}", backup_root.display()))?;
-    fs::set_permissions(&backup_root, fs::Permissions::from_mode(0o700))?;
+    let backup_path = root.join(BACKUP_DIRECTORY).join(&backup_id);
+    at::mkdirat(&backups, backup_id.as_str(), Mode::from_raw_mode(0o700))
+        .with_context(|| format!("cannot create backup directory {}", backup_path.display()))?;
+    let backup_root = Arc::new(open_directory(&backups, Path::new(&backup_id))?);
 
     let mut changes = Vec::new();
     let mut created_directories = Vec::new();
-    let mut directory_cache = DirectoryCache::with_file_descriptor_limit(file_descriptor_limit);
     let result = (|| {
-        for_each_payload(&options.archive, &manifest, |entry, reader| {
+        for_each_file_payload(&mut archive, &manifest, |entry, reader| {
             ensure!(
                 payload_order
                     .next()
@@ -351,30 +456,58 @@ pub fn apply(options: &ApplyOptions) -> Result<UpdateManifest> {
             entries: manifest.entries.clone(),
         };
         write_record(
-            &root,
+            record_destination,
             &record_relative,
             &record,
             &backup_root,
             &mut changes,
-            &mut created_directories,
             &mut directory_cache,
         )?;
-        File::open(&backup_root)?.sync_all()?;
+        backup_root.sync_all()?;
         Ok::<(), anyhow::Error>(())
     })();
 
+    drop(archive);
     if let Err(error) = result {
-        let rollback_result = rollback(&changes, &created_directories);
+        directory_cache.rollback = RollbackLinks::default();
+        let rollback_result = rollback(changes, &created_directories);
         return match rollback_result {
             Ok(()) => Err(error.context("update failed; all changed files were rolled back")),
             Err(rollback_error) => Err(error.context(format!(
                 "update failed and rollback also failed: {rollback_error:#}; recovery files remain in {}",
-                backup_root.display()
+                fs::read_link(format!("/proc/self/fd/{}", backup_root.as_raw_fd())).unwrap_or(backup_path).display()
             ))),
         };
     }
 
     Ok(manifest)
+}
+
+fn check_update_sequence(
+    root: &Path,
+    manifest: &UpdateManifest,
+    previous: Option<&InstalledRecord>,
+    allow_downgrade: bool,
+) -> Result<()> {
+    if let Some(base_sequence) = manifest.base_sequence {
+        let installed_sequence = read_installed_build_sequence(root)?;
+        ensure!(
+            installed_sequence == base_sequence,
+            "update package requires base build {}, but installed system is at build {}",
+            base_sequence,
+            installed_sequence
+        );
+    }
+    if let Some(record) = previous {
+        ensure!(
+            allow_downgrade || manifest.sequence > record.sequence,
+            "update sequence {} is not newer than installed sequence {}; use --allow-downgrade to override",
+            manifest.sequence,
+            record.sequence
+        );
+    }
+
+    Ok(())
 }
 
 pub fn trust_key(public_key: &Path, root: &Path) -> Result<PathBuf> {
@@ -405,12 +538,8 @@ pub fn trust_key(public_key: &Path, root: &Path) -> Result<PathBuf> {
             file.sync_all()?;
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let existing = key::read_verifying_key(open_at(
-                &directory,
-                OsStr::new(&filename),
-                libc::O_RDONLY | libc::O_NONBLOCK,
-                0,
-            )?)?;
+            let existing =
+                key::read_verifying_key(open_regular_file_at(&directory, OsStr::new(&filename))?)?;
             ensure!(
                 existing.to_bytes() == verifying_key.to_bytes(),
                 "a different key already exists at {}",
@@ -526,7 +655,7 @@ fn apply_file(
         entry,
         reader,
         previous,
-        backup_root,
+        &Arc::new(File::open(backup_root)?),
         changes,
         &mut directory_context,
     )
@@ -537,7 +666,7 @@ fn apply_file_with_cache(
     entry: &UpdateEntry,
     reader: &mut dyn Read,
     previous: Option<&InstalledRecord>,
-    backup_root: &Path,
+    backup_root: &Arc<File>,
     changes: &mut Vec<AppliedChange>,
     directory_context: &mut DirectoryContext<'_>,
 ) -> Result<()> {
@@ -579,7 +708,12 @@ fn apply_file_with_cache(
     );
     file.set_permissions(fs::Permissions::from_mode(entry.mode))?;
     file.sync_all()?;
-    let backup = snapshot_existing(root, &destination, &entry.path, backup_root)?;
+    let backup = snapshot_existing(
+        &destination,
+        &entry.path,
+        backup_root,
+        directory_context.cache,
+    )?;
     staged.persist(&destination)?;
     changes.push(AppliedChange {
         destination,
@@ -602,7 +736,7 @@ fn apply_symlink(
         root,
         entry,
         reader,
-        backup_root,
+        &Arc::new(File::open(backup_root)?),
         changes,
         created_directories,
         &mut directory_cache,
@@ -613,7 +747,7 @@ fn apply_symlink_with_cache(
     root: &Path,
     entry: &UpdateEntry,
     reader: &mut dyn Read,
-    backup_root: &Path,
+    backup_root: &Arc<File>,
     changes: &mut Vec<AppliedChange>,
     created_directories: &mut Vec<Destination>,
     directory_cache: &mut DirectoryCache,
@@ -635,7 +769,7 @@ fn apply_symlink_with_cache(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("symlink '{}' has no target", entry.path))?;
     let staged = destination.stage_symlink(Path::new(target))?;
-    let backup = snapshot_existing(root, &destination, &entry.path, backup_root)?;
+    let backup = snapshot_existing(&destination, &entry.path, backup_root, directory_cache)?;
     staged.persist(&destination)?;
     changes.push(AppliedChange {
         destination,
@@ -659,7 +793,7 @@ fn apply_delete(
         entry,
         reader,
         previous,
-        backup_root,
+        &Arc::new(File::open(backup_root)?),
         changes,
         &mut directory_cache,
     )
@@ -670,7 +804,7 @@ fn apply_delete_with_cache(
     entry: &UpdateEntry,
     reader: &mut dyn Read,
     previous: Option<&InstalledRecord>,
-    backup_root: &Path,
+    backup_root: &Arc<File>,
     changes: &mut Vec<AppliedChange>,
     directory_cache: &mut DirectoryCache,
 ) -> Result<()> {
@@ -690,7 +824,7 @@ fn apply_delete_with_cache(
     if entry.config && is_modified_deleted_config(&destination, &metadata, entry, previous)? {
         return Ok(());
     }
-    let backup = snapshot_existing(root, &destination, &entry.path, backup_root)?;
+    let backup = snapshot_existing(&destination, &entry.path, backup_root, directory_cache)?;
     destination
         .remove(AtFlags::empty())
         .with_context(|| format!("cannot remove update path {}", destination.path.display()))?;
@@ -707,22 +841,8 @@ fn is_modified_deleted_config(
     deleted: &UpdateEntry,
     previous: Option<&InstalledRecord>,
 ) -> Result<bool> {
-    if !FileType::from_raw_mode(current_metadata.st_mode).is_file() {
-        return Ok(true);
-    }
-    let Some(installed_hash) = previous
-        .and_then(|record| {
-            record
-                .entries
-                .iter()
-                .find(|entry| entry.path == deleted.path)
-        })
-        .filter(|entry| entry.kind == EntryKind::File)
-        .and_then(|entry| entry.sha256.as_deref())
-    else {
-        return Ok(true);
-    };
-    Ok(sha256_file(destination)? != installed_hash)
+    let regular = FileType::from_raw_mode(current_metadata.st_mode).is_file();
+    config_modified(regular, deleted, previous, || sha256_file(destination))
 }
 
 fn is_modified_config(
@@ -734,23 +854,34 @@ fn is_modified_config(
     let Some(metadata) = current_metadata else {
         return Ok(false);
     };
-    if !FileType::from_raw_mode(metadata.st_mode).is_file() {
+    let regular = FileType::from_raw_mode(metadata.st_mode).is_file();
+    config_modified(regular, incoming, previous, || sha256_file(destination))
+}
+
+fn config_modified(
+    regular: bool,
+    entry: &UpdateEntry,
+    previous: Option<&InstalledRecord>,
+    current_hash: impl FnOnce() -> Result<String>,
+) -> Result<bool> {
+    if !regular {
         return Ok(true);
-    }
-    let current_hash = sha256_file(destination)?;
-    if Some(current_hash.as_str()) == incoming.sha256.as_deref() {
-        return Ok(false);
     }
     let installed_hash = previous
         .and_then(|record| {
-            record
+            let index = record
                 .entries
-                .iter()
-                .find(|entry| entry.path == incoming.path)
+                .binary_search_by(|old| old.path.cmp(&entry.path))
+                .ok()?;
+            Some(&record.entries[index])
         })
-        .filter(|entry| entry.kind == EntryKind::File)
-        .and_then(|entry| entry.sha256.as_deref());
-    Ok(installed_hash != Some(current_hash.as_str()))
+        .filter(|old| old.kind == EntryKind::File)
+        .and_then(|old| old.sha256.as_deref());
+    if entry.kind == EntryKind::Delete && installed_hash.is_none() {
+        return Ok(true);
+    }
+    let hash = current_hash()?;
+    Ok(Some(hash.as_str()) != entry.sha256.as_deref() && Some(hash.as_str()) != installed_hash)
 }
 
 fn resolve_protected_path(root: &Path, relative: &str) -> Result<Vec<PathBuf>> {
@@ -832,7 +963,7 @@ fn resolve_destination_with_cache(
         relative,
         Some(created_directories),
         allow_protected,
-        directory_cache,
+        Some(directory_cache),
     )?
     .ok_or_else(|| anyhow::anyhow!("missing update destination parent"))
 }
@@ -848,7 +979,34 @@ fn resolve_existing_destination_with_cache(
     relative: &str,
     directory_cache: &mut DirectoryCache,
 ) -> Result<Option<Destination>> {
-    resolve_path(root, relative, None, false, directory_cache)
+    resolve_path(root, relative, None, false, Some(directory_cache))
+}
+
+fn resolved_leaf(root: &Path, path: &Path) -> Result<Destination> {
+    let mut parent = open_root_directory(root)?;
+    let relative = path.strip_prefix(root)?;
+    for part in relative
+        .parent()
+        .context("missing resolved parent")?
+        .components()
+    {
+        parent = open_directory(&parent, Path::new(part.as_os_str()))?;
+    }
+    Ok(Destination {
+        parent: parent.into(),
+        name: relative
+            .file_name()
+            .context("missing resolved name")?
+            .into(),
+        path: path.to_owned(),
+    })
+}
+
+fn open_root_directory(root: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)
 }
 
 fn resolve_path(
@@ -856,7 +1014,7 @@ fn resolve_path(
     relative: &str,
     mut created_directories: Option<&mut Vec<Destination>>,
     allow_protected: bool,
-    directory_cache: &mut DirectoryCache,
+    mut directory_cache: Option<&mut DirectoryCache>,
 ) -> Result<Option<Destination>> {
     let components: Vec<_> = relative.split('/').collect();
     ensure!(!components.is_empty(), "empty update path");
@@ -868,11 +1026,13 @@ fn resolve_path(
         protected_update_paths(root)?
     };
     let protected = (!allow_protected).then_some(protected.as_slice());
-    let root_directory = File::options()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(root)?;
-    let root_directory = directory_cache.share(root_directory)?;
+    let root_directory = open_root_directory(root)?;
+    // Read-only preflight walks need only the root and current parent open.
+    let mut share = |directory| match &mut directory_cache {
+        Some(cache) => cache.share(directory),
+        None => Ok(Arc::new(directory)),
+    };
+    let root_directory = share(root_directory)?;
     let mut parent = Arc::clone(&root_directory);
     let mut current = root.to_path_buf();
     for component in &components[..components.len() - 1] {
@@ -901,13 +1061,13 @@ fn resolve_path(
                 parent = Arc::clone(&root_directory);
                 for part in resolved.strip_prefix(root)?.components() {
                     let directory = open_directory(&parent, Path::new(part.as_os_str()))?;
-                    parent = directory_cache.share(directory)?;
+                    parent = share(directory)?;
                 }
                 current = resolved;
             }
             Some(metadata) if FileType::from_raw_mode(metadata.st_mode).is_dir() => {
                 let directory = open_directory(&parent, Path::new(component))?;
-                parent = directory_cache.share(directory)?;
+                parent = share(directory)?;
                 current = candidate.path;
             }
             Some(_) => bail!(
@@ -928,7 +1088,7 @@ fn resolve_path(
                 created.push(candidate);
                 let directory = open_directory(&parent, Path::new(component))?;
                 directory.set_permissions(fs::Permissions::from_mode(0o755))?;
-                parent = directory_cache.share(directory)?;
+                parent = share(directory)?;
             }
         }
     }
@@ -941,68 +1101,61 @@ fn resolve_path(
     Ok(Some(destination))
 }
 
+// Recovery files keep their logical layout on disk. Walk from the pinned
+// transaction directory on each access to avoid one retained FD per backup.
+fn backup_destination(directory: &Arc<File>, relative: &Path) -> Result<Destination> {
+    let mut parent = Arc::clone(directory);
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            bail!("invalid backup path");
+        };
+        if components.peek().is_none() {
+            return Ok(Destination {
+                parent,
+                name: name.to_owned(),
+                path: relative.to_owned(),
+            });
+        }
+        match at::mkdirat(&parent, name, Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        parent = Arc::new(open_directory(&parent, Path::new(name))?);
+    }
+    bail!("empty backup path")
+}
+
 fn snapshot_existing(
-    _root: &Path,
     destination: &Destination,
     relative: &str,
-    backup_root: &Path,
-) -> Result<Option<Snapshot>> {
-    let Some(metadata) = destination.existing_metadata()? else {
+    backup_root: &Arc<File>,
+    directory_cache: &mut DirectoryCache,
+) -> Result<Option<Original>> {
+    if destination.existing_metadata()?.is_none() {
         return Ok(None);
-    };
-    let backup = backup_root.join(relative);
-    let backup_parent = backup
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("backup path has no parent"))?;
-    fs::create_dir_all(backup_parent)?;
-    ensure!(
-        backup.starts_with(backup_root),
-        "backup path escaped backup directory"
-    );
-    if FileType::from_raw_mode(metadata.st_mode).is_symlink() {
-        symlink(destination.read_link()?, &backup)?;
-        Ok(Some(Snapshot {
-            path: backup,
-            kind: SnapshotKind::Symlink,
-        }))
-    } else {
-        let mut source = destination.open_file()?;
-        // Save ownership and mode from the same inode as the backed-up bytes.
-        let metadata = source.metadata()?;
-        ensure!(metadata.is_file(), "backup source must be a regular file");
-        let mut saved = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&backup)?;
-        io::copy(&mut source, &mut saved)?;
-        saved.set_permissions(metadata.permissions())?;
-        saved.sync_all()?;
-        Ok(Some(Snapshot {
-            path: backup,
-            kind: SnapshotKind::File(metadata),
-        }))
     }
+    let backup = backup_destination(backup_root, Path::new(relative))?;
+    directory_cache.ensure_recovery_room(destination)?;
+    let mut original = directory_cache.rollback.take(destination)?;
+    original.save_copy(destination, backup_root, &backup)?;
+    Ok(Some(original))
 }
 
 fn write_record(
-    root: &Path,
+    destination: Destination,
     relative: &str,
     record: &InstalledRecord,
-    backup_root: &Path,
+    backup_root: &Arc<File>,
     changes: &mut Vec<AppliedChange>,
-    created_directories: &mut Vec<Destination>,
     directory_cache: &mut DirectoryCache,
 ) -> Result<()> {
-    let destination =
-        resolve_destination_with_cache(root, relative, created_directories, true, directory_cache)?;
     let bytes = serde_json::to_vec_pretty(record)?;
     let (staged, mut file) = destination.stage_file()?;
     file.write_all(&bytes)?;
     file.set_permissions(fs::Permissions::from_mode(0o644))?;
     file.sync_all()?;
-    let backup = snapshot_existing(root, &destination, relative, backup_root)?;
+    let backup = snapshot_existing(&destination, relative, backup_root, directory_cache)?;
     staged.persist(&destination)?;
     changes.push(AppliedChange {
         destination,
@@ -1011,13 +1164,14 @@ fn write_record(
     Ok(())
 }
 
-fn rollback(changes: &[AppliedChange], created_directories: &[Destination]) -> Result<()> {
+fn rollback(mut changes: Vec<AppliedChange>, created_directories: &[Destination]) -> Result<()> {
     let mut errors = Vec::new();
-    for change in changes.iter().rev() {
+    for change in changes.iter_mut().rev() {
         if let Err(error) = restore_change(change) {
             errors.push(format!("{}: {error:#}", change.destination.path.display()));
         }
     }
+    drop(changes);
     for directory in created_directories.iter().rev() {
         if let Err(error) = directory.remove(AtFlags::REMOVEDIR) {
             if error.kind() != io::ErrorKind::NotFound
@@ -1034,43 +1188,9 @@ fn rollback(changes: &[AppliedChange], created_directories: &[Destination]) -> R
     }
 }
 
-fn restore_change(change: &AppliedChange) -> Result<()> {
-    restore_change_with_owner(change, |file, metadata| {
-        fchown(file, Some(metadata.uid()), Some(metadata.gid())).context("cannot restore ownership")
-    })
-}
-
-fn restore_change_with_owner(
-    change: &AppliedChange,
-    restore_owner: impl FnOnce(&File, &fs::Metadata) -> Result<()>,
-) -> Result<()> {
-    if let Some(metadata) = change.destination.metadata()? {
-        if FileType::from_raw_mode(metadata.st_mode).is_dir() {
-            bail!(
-                "cannot remove directory while rolling back {}",
-                change.destination.path.display()
-            );
-        }
-    }
-    if let Some(backup) = &change.backup {
-        match &backup.kind {
-            SnapshotKind::Symlink => {
-                let staged = change
-                    .destination
-                    .stage_symlink(&fs::read_link(&backup.path)?)?;
-                staged.persist(&change.destination)?;
-            }
-            SnapshotKind::File(metadata) => {
-                let (staged, mut file) = change.destination.stage_file()?;
-                io::copy(&mut File::open(&backup.path)?, &mut file)?;
-                // Keep the staged file private until ownership is restored.
-                // chown can clear setuid/setgid bits, so apply the saved mode last.
-                restore_owner(&file, metadata)?;
-                file.set_permissions(metadata.permissions())?;
-                file.sync_all()?;
-                staged.persist(&change.destination)?;
-            }
-        }
+fn restore_change(change: &mut AppliedChange) -> Result<()> {
+    if let Some(original) = &mut change.backup {
+        original.restore(&change.destination)?;
     } else if change.destination.metadata()?.is_some() {
         change.destination.remove(AtFlags::empty())?;
     }
@@ -1091,13 +1211,8 @@ fn read_installed_build_sequence(root: &Path) -> Result<u64> {
         0,
     )
     .context("cannot open target /etc directory without following symlinks")?;
-    let file = open_at(
-        &etc_directory,
-        OsStr::new("arkana-build-number"),
-        libc::O_RDONLY | libc::O_NONBLOCK,
-        0,
-    )
-    .context("cannot open target /etc/arkana-build-number without following symlinks")?;
+    let file = open_regular_file_at(&etc_directory, OsStr::new("arkana-build-number"))
+        .context("cannot inspect target /etc/arkana-build-number without following symlinks")?;
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file() && metadata.len() <= 32,
@@ -1120,20 +1235,41 @@ fn read_installed_build_sequence(root: &Path) -> Result<u64> {
         .context("target /etc/arkana-build-number is outside the supported range")
 }
 
-fn read_record(path: &Path, expected_name: &str) -> Result<Option<InstalledRecord>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+fn read_record(
+    root: &Path,
+    relative: &str,
+    expected_name: &str,
+) -> Result<Option<InstalledRecord>> {
+    let Some(destination) = resolve_path(root, relative, None, true, None)? else {
+        return Ok(None);
+    };
+    read_record_at(&destination, expected_name)
+}
+
+fn read_record_at(
+    destination: &Destination,
+    expected_name: &str,
+) -> Result<Option<InstalledRecord>> {
+    let Some(metadata) = destination.metadata()? else {
+        return Ok(None);
     };
     ensure!(
-        metadata.file_type().is_file() && metadata.len() <= MAX_MANIFEST_BYTES,
-        "installed record must be a regular file: {}",
-        path.display()
+        FileType::from_raw_mode(metadata.st_mode).is_file(),
+        "installed record must be a regular file"
     );
-    let bytes = fs::read(path)?;
+    let file = destination.open_file()?;
+    ensure!(
+        file.metadata()?.len() <= MAX_MANIFEST_BYTES,
+        "installed record exceeds size limit"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_MANIFEST_BYTES,
+        "installed record exceeds size limit"
+    );
     let record: InstalledRecord = serde_json::from_slice(&bytes)
-        .with_context(|| format!("invalid installed record {}", path.display()))?;
+        .with_context(|| format!("invalid installed record {}", destination.path.display()))?;
     ensure!(
         record.format_version == RECORD_FORMAT
             && valid_name(&record.name)
@@ -1158,27 +1294,62 @@ fn read_record(path: &Path, expected_name: &str) -> Result<Option<InstalledRecor
     Ok(Some(record))
 }
 
-fn ensure_state_directory(root: &Path, relative: &str) -> Result<()> {
+fn ensure_state_directory(root: &Path, relative: &str) -> Result<Arc<File>> {
     let mut created = Vec::new();
     let marker = format!("{relative}/.arkup-directory-marker");
     let marker_path = resolve_destination(root, &marker, &mut created, true)?;
-    ensure!(
-        marker_path.parent.metadata()?.is_dir(),
-        "cannot create arkup state directory"
-    );
-    Ok(())
+    Ok(marker_path.parent)
 }
 
-fn acquire_lock(root: &Path) -> Result<File> {
-    let lock_path = root.join(STATE_DIRECTORY).join("arkup.lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&lock_path)
-        .with_context(|| format!("cannot open arkup lock {}", lock_path.display()))?;
+fn state_child_directory(
+    root: &Path,
+    state: &Arc<File>,
+    name: &str,
+    create: bool,
+) -> Result<Option<Arc<File>>> {
+    let child = Destination {
+        parent: Arc::clone(state),
+        name: name.into(),
+        path: root.join(STATE_DIRECTORY).join(name),
+    };
+    match child.metadata()? {
+        Some(stat) if FileType::from_raw_mode(stat.st_mode).is_symlink() => {
+            // Resolve an existing directory alias from the locked parent,
+            // then reopen its bounded components without following symlinks.
+            let target = PathBuf::from(format!("/proc/self/fd/{}", state.as_raw_fd()))
+                .join(name)
+                .canonicalize()?;
+            let relative = target
+                .strip_prefix(root)
+                .context("state directory alias escapes target root")?;
+            let mut directory = open_root_directory(root)?;
+            for component in relative.components() {
+                directory = open_directory(&directory, Path::new(component.as_os_str()))?;
+            }
+            Ok(Some(Arc::new(directory)))
+        }
+        None if !create => Ok(None),
+        metadata => {
+            if metadata.is_none() {
+                create_directory(state, name)?;
+            }
+            let directory = open_directory(state, Path::new(name))?;
+            if metadata.is_none() {
+                directory.set_permissions(fs::Permissions::from_mode(0o755))?;
+            }
+            Ok(Some(Arc::new(directory)))
+        }
+    }
+}
+
+fn acquire_lock(state: &File) -> Result<File> {
+    let file = open_at(
+        state,
+        OsStr::new("arkup.lock"),
+        libc::O_RDWR | libc::O_CREAT,
+        0o600,
+    )
+    .context("cannot open arkup lock")?;
     let result = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) };
     ensure!(
         result == 0,
@@ -1236,6 +1407,7 @@ fn sha256_file(destination: &Destination) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    mod hardening;
     use super::*;
     use crate::archive::{PackOptions, create_pack};
     use crate::key::generate_keypair;
@@ -1253,17 +1425,23 @@ mod tests {
         assert_eq!(cache.directories.len(), 1);
     }
 
+    fn isolated_test(test: &str) -> bool {
+        const CHILD_TEST: &str = "ARKUP_REGRESSION_CHILD";
+        if std::env::var(CHILD_TEST).as_deref() == Ok(test) {
+            return true;
+        }
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--include-ignored", "--exact", test])
+            .env(CHILD_TEST, test)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{test} child failed");
+        false
+    }
+
     // Set hard limits only inside a child whose other tests are filtered out.
     fn fd_test_child(test: &str, hard_limit: libc::rlim_t) -> bool {
-        const CHILD_TEST: &str = "ARKUP_FD_REGRESSION_CHILD";
-        if std::env::var(CHILD_TEST).as_deref() != Ok(test) {
-            let status = Command::new(std::env::current_exe().unwrap())
-                .arg("--exact")
-                .arg(test)
-                .env(CHILD_TEST, test)
-                .status()
-                .unwrap();
-            assert!(status.success(), "{test} child failed");
+        if !isolated_test(test) {
             return false;
         }
         let limits = libc::rlimit {
@@ -1299,6 +1477,25 @@ mod tests {
             architecture: None,
             allow_downgrade: false,
         }
+    }
+
+    fn second_fd_test_pack(temp: &Path, options: &mut ApplyOptions, deletions: Vec<String>) {
+        options.archive = temp.join("second.aup");
+        create_pack(&PackOptions {
+            source: temp.join("source"),
+            deletions,
+            system_files: Vec::new(),
+            name: "fd-test".into(),
+            version: "2.0".into(),
+            sequence: 2,
+            base_sequence: None,
+            system_update: false,
+            architecture: "any".into(),
+            description: "config deletion through an alias".into(),
+            signing_key: options.supplied_key.as_ref().unwrap().with_extension("key"),
+            output: options.archive.clone(),
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1441,7 +1638,7 @@ mod tests {
             matches!(result, Err(error) if format!("{error:#}").contains("process hard limit"))
         );
         assert!(root.join("new").is_dir());
-        rollback(&[], &journal).unwrap();
+        rollback(Vec::new(), &journal).unwrap();
         assert!(!root.join("new").exists());
     }
 
@@ -1698,31 +1895,45 @@ mod tests {
     }
 
     #[test]
-    fn failed_owner_restore_keeps_destination_and_recovery_backup() {
+    fn failed_inode_restore_keeps_recovery_link_and_copy() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("root");
-        fs::create_dir(&root).unwrap();
-        let destination_path = root.join("installed-file");
-        let backup_path = temp.path().join("original-file");
-        fs::write(&destination_path, b"updated file").unwrap();
-        fs::write(&backup_path, b"original file").unwrap();
-        let backup = Snapshot {
-            path: backup_path.clone(),
-            kind: SnapshotKind::File(fs::metadata(&backup_path).unwrap()),
-        };
-        let change = AppliedChange {
-            destination: resolve_destination(&root, "installed-file", &mut Vec::new(), false)
-                .unwrap(),
-            backup: Some(backup),
-        };
-
-        let result = restore_change_with_owner(&change, |_, _| {
-            bail!("simulated ownership restoration failure")
-        });
-
+        let backup_root = temp.path().join("backup");
+        fs::create_dir(&backup_root).unwrap();
+        let path = temp.path().join("file");
+        fs::write(&path, b"original").unwrap();
+        let destination = resolve_destination(temp.path(), "file", &mut Vec::new(), false).unwrap();
+        let mut cache = DirectoryCache::default();
+        let mut original = snapshot_existing(
+            &destination,
+            "file",
+            &Arc::new(File::open(&backup_root).unwrap()),
+            &mut cache,
+        )
+        .unwrap()
+        .unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let result = original.restore(&destination);
         assert!(result.is_err());
-        assert_eq!(fs::read(destination_path).unwrap(), b"updated file");
-        assert_eq!(fs::read(backup_path).unwrap(), b"original file");
+        drop(original);
+        drop(cache);
+        let recovery = fs::read_dir(temp.path())
+            .unwrap()
+            .flatten()
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".arkup-rollback-")
+            })
+            .unwrap();
+        let saved = fs::read_dir(recovery.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(saved.path()).unwrap(), b"original");
+        assert_eq!(fs::read(backup_root.join("file")).unwrap(), b"original");
+        assert!(path.is_dir());
     }
 
     #[test]
@@ -2026,14 +2237,18 @@ mod tests {
 
     #[test]
     fn failed_update_restores_files_and_rejects_replay() {
-        check_failed_update_restores_files(None);
+        if isolated_test("install::tests::failed_update_restores_files_and_rejects_replay") {
+            check_failed_update_restores_files(None);
+        }
     }
 
     #[test]
     #[ignore = "requires root to create a file owned by another user and group"]
     fn failed_update_restores_unprivileged_file_ownership() {
         assert_eq!(unsafe { libc::geteuid() }, 0, "run this test as root");
-        check_failed_update_restores_files(Some((65534, 65533)));
+        if isolated_test("install::tests::failed_update_restores_unprivileged_file_ownership") {
+            check_failed_update_restores_files(Some((65534, 65533)));
+        }
     }
 
     fn check_failed_update_restores_files(owner: Option<(u32, u32)>) {
@@ -2086,11 +2301,32 @@ mod tests {
         original
             .set_permissions(fs::Permissions::from_mode(0o6755))
             .unwrap();
+        let alias = root.join("usr/bin/other-name");
+        fs::hard_link(&destination, &alias).unwrap();
+        at::fsetxattr(
+            &original,
+            "user.arkup-test",
+            b"preserved",
+            at::XattrFlags::empty(),
+        )
+        .unwrap();
+        // Linux v2 file-capability xattr, with CAP_NET_BIND_SERVICE permitted.
+        let mut caps = [0u8; 20];
+        caps[3] = 2;
+        caps[5] = 4;
+        if owner.is_some() {
+            at::fsetxattr(
+                &original,
+                "security.capability",
+                &caps,
+                at::XattrFlags::empty(),
+            )
+            .unwrap();
+        }
         let original_metadata = original.metadata().unwrap();
 
         fs::write(source.join("usr/bin/a-tool"), b"version two").unwrap();
-        fs::write(source.join("usr/bin/z-blocked"), b"blocked file").unwrap();
-        fs::create_dir(root.join("usr/bin/z-blocked")).unwrap();
+        fs::write(source.join("usr/bin/z-blocked"), [0; 8192]).unwrap();
         create_pack(&PackOptions {
             source,
             deletions: Vec::new(),
@@ -2106,17 +2342,39 @@ mod tests {
             output: package2.clone(),
         })
         .unwrap();
+        // Inject a staging write failure after the first replacement. A
+        // directory at z-blocked is now rejected before the transaction.
+        let limit = libc::rlimit {
+            rlim_cur: 4096,
+            rlim_max: 4096,
+        };
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
         let error = apply(&options(package2)).unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("all changed files were rolled back")
+                .contains("all changed files were rolled back"),
+            "{error:#}"
         );
         assert_eq!(
             fs::read(root.join("usr/bin/a-tool")).unwrap(),
             b"version one"
         );
         let restored = fs::metadata(&destination).unwrap();
+        assert_eq!(restored.ino(), original_metadata.ino());
+        assert_eq!(restored.ino(), fs::metadata(alias).unwrap().ino());
+        assert_eq!(restored.nlink(), 2);
+        let file = File::open(&destination).unwrap();
+        let mut attr = [0u8; 64];
+        let len = at::fgetxattr(&file, "user.arkup-test", &mut attr[..]).unwrap();
+        assert_eq!(&attr[..len], b"preserved");
+        if owner.is_some() {
+            let len = at::fgetxattr(&file, "security.capability", &mut attr[..]).unwrap();
+            assert_eq!(&attr[..len], caps);
+        }
         assert_eq!(restored.uid(), original_metadata.uid());
         assert_eq!(restored.gid(), original_metadata.gid());
         assert_eq!(restored.permissions().mode() & 0o7777, 0o6755);
@@ -2387,7 +2645,7 @@ mod tests {
                 fs::read(protected.join("tool.arkup-new")).unwrap(),
                 b"protected sidecar"
             );
-            rollback(&changes, &directories).unwrap();
+            rollback(changes, &directories).unwrap();
             assert_eq!(fs::read(moved.join("tool")).unwrap(), b"local content");
             assert!(!moved.join("tool.arkup-new").exists());
             assert_eq!(
@@ -2414,7 +2672,13 @@ mod tests {
         let destination = resolve_existing_destination(&root, "lib/tool")
             .unwrap()
             .unwrap();
-        let saved = snapshot_existing(&root, &destination, "lib/tool", &backup).unwrap();
+        let saved = snapshot_existing(
+            &destination,
+            "lib/tool",
+            &Arc::new(File::open(&backup).unwrap()),
+            &mut DirectoryCache::default(),
+        )
+        .unwrap();
         fs::rename(&original, &moved).unwrap();
         symlink(&protected, &original).unwrap();
         let staged = destination.stage_symlink(Path::new("other-tool")).unwrap();
@@ -2425,7 +2689,7 @@ mod tests {
         );
         destination.remove(AtFlags::empty()).unwrap();
         assert!(fs::symlink_metadata(moved.join("tool")).is_err());
-        restore_change(&AppliedChange {
+        restore_change(&mut AppliedChange {
             destination,
             backup: saved,
         })
@@ -2676,23 +2940,11 @@ mod tests {
             }
             symlink("etc", root.join("z-alias")).unwrap();
             fs::remove_file(source.join("etc/old")).unwrap();
-            options.archive = temp.path().join("second.aup");
-            create_pack(&PackOptions {
-                source,
-                deletions: vec!["etc/old".into(), "z-alias/old/tool".into()],
-                system_files: Vec::new(),
-                name: "fd-test".into(),
-                version: "2.0".into(),
-                sequence: 2,
-                base_sequence: None,
-                system_update: false,
-                architecture: "any".into(),
-                description: "config deletion through an alias".into(),
-                signing_key: options.supplied_key.as_ref().unwrap().with_extension("key"),
-                output: options.archive.clone(),
-            })
-            .unwrap();
-            options.allow_downgrade = false;
+            second_fd_test_pack(
+                temp.path(),
+                &mut options,
+                vec!["etc/old".into(), "z-alias/old/tool".into()],
+            );
             let result = apply(&options);
             if modified {
                 assert!(result.is_err());
